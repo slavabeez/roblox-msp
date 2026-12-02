@@ -807,4 +807,172 @@ check('Stop during yielding connect closes the late socket', rt => {
   `);
 });
 
+const studioFixture = `
+    local socket = MOCK_SOCKETS[1]
+    local function call(id, action, payload)
+        request(socket, id, action, payload)
+        advance(0.1)
+        local answer = assert(response(socket, id), "no response for " .. id)
+        assert(not answer.error, tostring(answer.error))
+        return answer.data
+    end
+    local function fails(id, action, payload)
+        request(socket, id, action, payload)
+        advance(0.1)
+        return assert(assert(response(socket, id), "no response for " .. id).error, id .. " unexpectedly succeeded")
+    end
+    local player = game.Players.LocalPlayer
+    player.Parent = game.Players
+    local playerScripts = Instance.new("PlayerScripts")
+    playerScripts.Name, playerScripts.Parent = "PlayerScripts", player
+    local folder = Instance.new("Folder")
+    folder.Name, folder.Parent = "Lib", workspace
+    local dotted = Instance.new("Folder")
+    dotted.Name, dotted.Parent = "v1.2", folder
+    local module = Instance.new("ModuleScript")
+    module.Name, module.Source, module.Parent = "Config", "return {speed = 1}", dotted
+    local localScript = Instance.new("LocalScript")
+    localScript.Name, localScript.Source, localScript.Parent = "Main", "MOCK_RUNS = (MOCK_RUNS or 0) + 1", playerScripts
+`;
+
+check('paths with dots resolve through bracket syntax and refs', rt => {
+  rt.start();
+  rt.execute(studioFixture + `
+    local listed = call("list", "list_scripts", {root = "game"})
+    local config
+    for _, item in ipairs(listed.scripts) do if item.name == "Config" then config = item end end
+    assert(config, "module missing from list_scripts")
+    assert(config.path == 'game.Workspace.Lib["v1.2"].Config', "unexpected escaped path " .. tostring(config.path))
+    local byPath = call("by-path", "read_scripts", {paths = {config.path}}).scripts[1]
+    assert(byPath.source == "return {speed = 1}" and byPath.origin == "source")
+    local byRef = call("by-ref", "read_scripts", {paths = {config.ref}}).scripts[1]
+    assert(byRef.ref == config.ref and byRef.source == byPath.source)
+    local missing = call("missing", "read_scripts", {paths = {"game.Workspace.Nope"}}).scripts[1]
+    assert(missing.error:find("not found", 1, true))
+    assert(fails("bad-path", "get_properties", {path = "game..Workspace"}):find("Invalid instance path", 1, true))
+  `);
+});
+
+check('edit_script reruns a client LocalScript and undo restores the original', rt => {
+  rt.start();
+  rt.execute(studioFixture + `
+    local edited = call("edit", "edit_script", {path = "game.Players.OfflinePlayer.PlayerScripts.Main",
+        source = "MOCK_EDITED = script.Name"})
+    assert(edited.applied == "rerun", "LocalScript in PlayerScripts was not rerun: " .. tostring(edited.applied))
+    assert(MOCK_EDITED == "Main", "edited source did not run with script bound to the original")
+    assert(localScript.Enabled == false, "original LocalScript stayed enabled")
+    local read = call("read", "read_scripts", {paths = {"game.Players.OfflinePlayer.PlayerScripts.Main"}}).scripts[1]
+    assert(read.origin == "edited" and read.source == "MOCK_EDITED = script.Name" and read.edited)
+    local syntax = fails("syntax", "edit_script", {path = "game.Players.OfflinePlayer.PlayerScripts.Main", source = "local = ("})
+    assert(syntax:find("Compile error", 1, true), syntax)
+    local history = call("history", "get_history")
+    assert(#history.history == 1 and #history.edited_scripts == 1)
+    local undone = call("undo", "undo", {steps = 1})
+    assert(undone.undone[1].ok and undone.remaining == 0)
+    assert(localScript.Enabled == true, "undo did not re-enable original")
+    local after = call("after", "read_scripts", {paths = {"game.Players.OfflinePlayer.PlayerScripts.Main"}}).scripts[1]
+    assert(after.origin == "source" and not after.edited)
+  `);
+});
+
+check('edit_script hot reloads a required ModuleScript table and revert restores it', rt => {
+  rt.start();
+  rt.execute(studioFixture + `
+    local required = {speed = 1, old = true}
+    require = function(target) assert(target == module, "wrong module"); return required end
+    local result = call("edit", "edit_script", {path = 'game.Workspace.Lib["v1.2"].Config',
+        source = "return {speed = 5, added = script.Name}", prune = true})
+    assert(result.applied == "hot_reload", tostring(result.applied))
+    assert(required.speed == 5 and required.added == "Config" and required.old == nil, "module table not patched")
+    local reverted = call("revert", "revert_script", {path = 'game.Workspace.Lib["v1.2"].Config'})
+    assert(reverted.reverted)
+    assert(required.speed == 1 and required.old == true and required.added == nil, "revert did not restore module")
+    local stored = call("store", "edit_script", {path = 'game.Workspace.Lib["v1.2"].Config', source = "return 1", mode = "store"})
+    assert(stored.applied == "store" and required.speed == 1)
+    local broken = fails("broken", "edit_script", {path = 'game.Workspace.Lib["v1.2"].Config', source = "error('nope')"})
+    assert(broken:find("Module runtime error", 1, true), broken)
+    local still = call("still", "read_scripts", {paths = {'game.Workspace.Lib["v1.2"].Config'}}).scripts[1]
+    assert(still.origin == "edited" and still.source == "return 1", "failed edit replaced the stored source")
+  `);
+});
+
+check('properties, attributes, create, clone, delete and undo behave like Studio edits', rt => {
+  rt.start();
+  rt.execute(studioFixture + `
+    local created = call("create", "create_instance", {class_name = "Part", parent = "game.Workspace.Lib",
+        name = "Door", properties = {Transparency = 0.5, Anchored = true}, attributes = {Locked = true}})
+    local door = assert(folder:FindFirstChild("Door"), "created part not parented")
+    assert(door.Transparency == 0.5 and door.Anchored == true and door:GetAttribute("Locked") == true)
+    local props = call("props", "get_properties", {path = created.ref, names = {"Transparency", "Parent", "NoSuch"}})
+    assert(props.properties.Transparency == 0.5)
+    assert(props.properties.Parent["$type"] == "Instance" and props.properties.Parent.value == "game.Workspace.Lib")
+    local set = call("set", "set_properties", {path = created.ref, properties = {Transparency = 1, Name = "Gate"}})
+    assert(set.applied == 2 and door.Name == "Gate" and door.Transparency == 1)
+    local moved = call("move", "set_properties", {path = created.ref,
+        properties = {Parent = {["$type"] = "Instance", value = "game.Workspace"}}})
+    assert(door.Parent == workspace and moved.path == "game.Workspace.Gate")
+    call("undo-move", "undo")
+    assert(door.Parent == folder, "undo did not restore parent")
+    call("undo-set", "undo")
+    assert(door.Name == "Door" and door.Transparency == 0.5, "undo did not restore properties")
+    door.Clone = function(self)
+        local copy = Instance.new(self.ClassName)
+        copy.Name = self.Name
+        return copy
+    end
+    local clone = call("clone", "clone_instance", {path = created.ref, name = "Door2"})
+    assert(folder:FindFirstChild("Door2") and clone.path == "game.Workspace.Lib.Door2")
+    call("delete", "delete_instance", {path = created.ref})
+    assert(door.Parent == nil and not folder:FindFirstChild("Door"))
+    call("undo-delete", "undo")
+    assert(door.Parent == folder, "undo did not restore deleted instance")
+    assert(fails("service", "delete_instance", {path = "game.Workspace"}):find("Refusing", 1, true))
+    local script = call("script", "create_instance", {class_name = "LocalScript", parent = "game.Players.OfflinePlayer.PlayerScripts",
+        name = "Injected", source = "MOCK_INJECTED = true"})
+    assert(script.script.applied == "rerun" and MOCK_INJECTED == true)
+  `);
+});
+
+check('exec returns encoded results and get_info lists capabilities', rt => {
+  rt.start();
+  rt.execute(studioFixture + `
+    local result = call("exec", "exec", {code = "return 1, 'two', {a = 3}, nil, workspace"})
+    assert(result.output == "1")
+    assert(result.results[2] == "two" and result.results[3].a == 3 and result.results[4]["$type"] == "nil")
+    assert(result.results[5]["$type"] == "Instance" and result.results[5].value == "game.Workspace")
+    local runtime = fails("runtime", "exec", {code = "error('boom')"})
+    assert(runtime:find("boom", 1, true))
+    local info = call("info", "get_info")
+    local names = table.concat(info.bridge.capabilities, ",")
+    assert(info.bridge.version == "2.1" and names:find("edit_script", 1, true) and names:find("undo", 1, true))
+  `);
+});
+
+check('get_output filters LogService history', rt => {
+  rt.execute(`
+    local logService = Instance.new("LogService")
+    function logService:GetLogHistory()
+        return {
+            {message = "hello", messageType = "Enum.MessageType.MessageOutput", timestamp = 1},
+            {message = "bad thing", messageType = "Enum.MessageType.MessageError", timestamp = 2},
+            {message = "hello again", messageType = "Enum.MessageType.MessageOutput", timestamp = 3},
+        }
+    end
+    local getService = game.GetService
+    function game:GetService(name)
+        if name == "LogService" then return logService end
+        return getService(self, name)
+    end
+  `);
+  rt.start();
+  rt.execute(studioFixture + `
+    local all = call("all", "get_output", {limit = 2})
+    assert(all.count == 2 and all.entries[1].message == "bad thing" and all.entries[2].message == "hello again")
+    local errors = call("errors", "get_output", {types = {"MessageError"}})
+    assert(errors.count == 1 and errors.entries[1].type == "MessageError")
+    local filtered = call("filtered", "get_output", {contains = "HELLO"})
+    assert(filtered.count == 2)
+  `);
+});
+
 console.log(`${passed} offline checks passed; syntax parsed as Lua 5.3.`);
