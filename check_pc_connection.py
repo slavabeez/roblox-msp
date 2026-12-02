@@ -19,6 +19,10 @@ from mcp.client.stdio import stdio_client
 TOOLS = frozenset({
     "get_place_info", "get_place_tree", "search_instances", "execute_luau",
     "decompile_script", "find_and_dump_animations", "save_full_place",
+    "list_scripts", "read_script", "grep_scripts", "edit_script", "revert_script",
+    "get_properties", "set_properties", "create_instance", "delete_instance", "clone_instance",
+    "move_instance", "undo_last_change", "get_change_history", "get_output_log",
+    "place_file_list_scripts", "place_file_read_script", "place_file_write_scripts",
 })
 JOB_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_JOB_BYTES = 1024 * 1024
